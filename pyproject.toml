@@ -1,0 +1,63 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "xauusd-ai-bot"
+version = "0.1.0"
+description = "Demo-only, multi-timeframe XAUUSD research and advisory platform"
+readme = "README.md"
+requires-python = ">=3.11,<3.14"
+license = { text = "Proprietary" }
+dependencies = [
+  "numpy>=1.26,<3",
+  "pandas>=2.2,<3",
+  "pyarrow>=18,<24",
+  "pydantic>=2.8,<3",
+  "pydantic-settings>=2.4,<3",
+  "rich>=13.7,<15",
+  "typer>=0.12,<1",
+]
+
+[project.optional-dependencies]
+mt5 = ["MetaTrader5>=5.0"]
+ml = [
+  "lightgbm>=4.5,<5",
+  "scikit-learn>=1.5,<2",
+  "xgboost>=2.1,<4",
+]
+tracking = ["mlflow>=3,<4", "optuna>=4,<5"]
+dashboard = [
+  "fastapi>=0.115,<1",
+  "uvicorn[standard]>=0.34,<1",
+]
+dev = [
+  "mypy>=1.11,<2",
+  "pandas-stubs>=2.2,<3",
+  "pytest>=8.3,<10",
+  "pytest-cov>=5,<8",
+  "ruff>=0.7,<1",
+]
+
+[project.scripts]
+goldbot = "goldbot.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/goldbot"]
+
+[tool.pytest.ini_options]
+addopts = "-q --strict-markers"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.mypy]
+python_version = "3.13"
+strict = true
+packages = ["goldbot"]
+

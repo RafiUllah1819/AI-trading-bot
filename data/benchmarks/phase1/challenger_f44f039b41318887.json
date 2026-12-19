@@ -1,0 +1,51 @@
+{
+  "strategy": "H4 trend + H1 ADX/DI + M30 EMA/VWAP + M15 pullback/breakout",
+  "research_rows": 11188,
+  "evaluation_rows": 3357,
+  "baseline_full": {
+    "trades": 248,
+    "wins": 96,
+    "losses": 152,
+    "win_rate": 0.3871,
+    "expectancy_r": -0.08436,
+    "profit_factor": 0.84483,
+    "maximum_drawdown_r": 25.21161,
+    "total_r": -20.92048
+  },
+  "advanced_full": {
+    "trades": 35,
+    "wins": 15,
+    "losses": 20,
+    "win_rate": 0.42857,
+    "expectancy_r": 0.0515,
+    "profit_factor": 1.12405,
+    "maximum_drawdown_r": 3.5,
+    "total_r": 1.8026
+  },
+  "baseline_evaluation": {
+    "trades": 70,
+    "wins": 24,
+    "losses": 46,
+    "win_rate": 0.34286,
+    "expectancy_r": -0.13265,
+    "profit_factor": 0.76304,
+    "maximum_drawdown_r": 11.57637,
+    "total_r": -9.28524
+  },
+  "advanced_evaluation": {
+    "trades": 11,
+    "wins": 4,
+    "losses": 7,
+    "win_rate": 0.36364,
+    "expectancy_r": 0.02917,
+    "profit_factor": 1.06784,
+    "maximum_drawdown_r": 3.14023,
+    "total_r": 0.32084
+  },
+  "promoted": false,
+  "blockers": [
+    "fewer than 30 chronological evaluation trades"
+  ],
+  "methodology": "All features use closed candles. M30 bars are resampled from complete pairs of M15 bars and become available only after the M30 close. Parameters are fixed before testing. The final 30% of history is evaluated chronologically with next-bar entries, spread, one position at a time, and stop-first handling when a candle touches both stop and target.",
+  "manifest": "data\\snapshots\\20261105T165233Z_GOLD\\manifest.json"
+}
