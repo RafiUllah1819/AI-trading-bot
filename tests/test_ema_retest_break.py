@@ -74,6 +74,8 @@ def _rows(path: Path, table: str = EMA.trades) -> list[dict[str, Any]]:
 def _advance(
     path: Path, m5: pd.DataFrame, now: datetime, gateway: Gateway, **kwargs: Any,
 ) -> None:
+    # Historical immediate-touch fixtures exercise settlement and the legacy entry path.
+    kwargs.setdefault("confirm_ema_close", False)
     retest.advance_ema_retest_break(
         path, gateway, "GOLD", m5, SPEC, now,  # type: ignore[arg-type]
         max_spread_points=80, slippage_points=5, **kwargs,
@@ -420,3 +422,33 @@ def test_vwap_rule_is_shown_but_stays_out_of_the_totals_the_trial_and_xm(tmp_pat
     report = read_focused_trade_history(path, "GOLD", at + timedelta(hours=1))
     assert report["strategies"][VWAP.name]["limited"]["period"]["net_pnl"] == 10
     assert report["combined_days"] == {} and report["entry_hours"] == {}
+
+
+@pytest.mark.parametrize("sign", [1, -1])
+def test_confirmed_retest_waits_for_rejection_and_uses_next_quote(tmp_path, sign):
+    frame = _touching(sign)
+    candle = frame.time.iloc[-1].to_pydatetime()
+    level = retest.waiting_retest(frame.iloc[:-1]).level
+    price = level + 2 * sign
+    gateway = Gateway(candle, [(level, level + .3)] * 50 + [(price, price + .3)] * 10)
+    path = tmp_path / "confirm.db"
+
+    def check(seconds):
+        retest.advance_ema_retest_break(
+            path, gateway, "GOLD", frame, SPEC, candle + timedelta(seconds=seconds),
+            max_spread_points=80, slippage_points=5, entries_only=True,
+        )
+
+    check(310)
+    assert not _rows(path)
+    frame.loc[len(frame)-1, "open"] = level
+    frame.loc[len(frame)-1, "close"] = price
+    frame.loc[len(frame)-1, "high"] = max(price, level) + .1
+    frame.loc[len(frame)-1, "low"] = min(price, level) - .1
+    check(290)
+    assert not _rows(path)
+    check(310)
+    check(320)
+    trade, = _rows(path)
+    assert trade["entry"] == pytest.approx(price + (.3 if sign == 1 else 0))
+    assert trade["opened"] == trade["confirmed_at"] == retest._stamp(candle + retest.CANDLE)

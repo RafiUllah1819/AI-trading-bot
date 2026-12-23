@@ -19,6 +19,7 @@ from goldbot.experimental.shadow_profit_portfolio import (
     PKT,
     TREND_TIMEOUT_MINUTES,
     _sources,
+    _strategy_hour_blocked,
 )
 from goldbot.experimental.shadow_watch import watched_live
 
@@ -75,7 +76,9 @@ def _tried(path: Path, since: datetime) -> set[str]:
 
 def _current_trade(db: sqlite3.Connection, symbol: str, allowed: tuple[str, ...],
                    now: datetime, started: datetime, tried: set[str],
-                   blocked_hours: tuple[int, ...] = ()) -> sqlite3.Row | None:
+                   blocked_hours: tuple[int, ...] = (),
+                   strategy_blocked_hours: dict[str, tuple[int, ...]] | None = None,
+                   loss_cooldown_minutes: int = 0) -> sqlite3.Row | None:
     """The trade the demo portfolio holds now, worked out from the shadow journals.
 
     One trade at a time from ``allowed``, whose order is the priority. Entries that open within a
@@ -105,6 +108,11 @@ def _current_trade(db: sqlite3.Connection, symbol: str, allowed: tuple[str, ...]
     if blocked_hours:
         rows = [row for row in rows if datetime.fromisoformat(
             row["opened_at"]).astimezone(PKT).hour not in blocked_hours]
+    strategy_blocked_hours = strategy_blocked_hours or {}
+    rows = [row for row in rows if not _strategy_hour_blocked(
+        row["strategy"], row["opened_at"], strategy_blocked_hours,
+    )]
+    loss_cooldown = timedelta(minutes=max(0, loss_cooldown_minutes))
     while rows := [row for row in rows if datetime.fromisoformat(row["opened_at"]) >= started]:
         first = datetime.fromisoformat(rows[0]["opened_at"])
         chosen = min(
@@ -115,7 +123,10 @@ def _current_trade(db: sqlite3.Connection, symbol: str, allowed: tuple[str, ...]
         if ended is None:
             return chosen  # type: ignore[no-any-return]
         # Entries from before this trade ended, or from the same choice, stay skipped.
-        started = max(datetime.fromisoformat(ended), first + TOGETHER)
+        ended_at = datetime.fromisoformat(ended)
+        if chosen["pnl"] is not None and float(chosen["pnl"]) < 0:
+            ended_at += loss_cooldown
+        started = max(ended_at, first + TOGETHER)
     return None
 
 
@@ -145,7 +156,9 @@ def portfolio_demo_candidates(
             return []
         row = _current_trade(db, settings.symbol, settings.demo_portfolio_strategies, now,
                              activated, _tried(settings.demo_execution_db, activated),
-                             settings.demo_portfolio_blocked_hours)
+                             settings.demo_portfolio_blocked_hours,
+                             settings.demo_portfolio_strategy_blocked_hours,
+                             settings.demo_portfolio_loss_cooldown_minutes)
         # Found by replaying an outage, or written before that was recorded: shadow only.
         if row is None or "recovered" not in row.keys() or row["recovered"]:  # noqa: SIM118
             return []

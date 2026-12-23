@@ -18,6 +18,8 @@ from goldbot.data.sqlite_wal import allow_reads_while_saving
 from goldbot.data.validation import only_closed_bars
 from goldbot.domain import SymbolSpec, Timeframe
 from goldbot.experimental.dual_rsi import record_dual_rsi_history
+from goldbot.experimental.ema921_breakout_final import FINAL_RULE, advance_breakout_final
+from goldbot.experimental.ema921_trend import VARIANTS
 from goldbot.experimental.ema_diagnostics import record_ema_diagnostics
 from goldbot.experimental.ema_retest_break import RULES, advance_ema_retest_break
 from goldbot.experimental.ema_wick_shadow import Quote, record_ema_wick_shadow
@@ -95,6 +97,27 @@ def _advance_retest(
     return "; ".join(errors) or None
 
 
+def _advance_breakout_final(
+    settings: Settings, gateway: ReadOnlyMT5Gateway, m5: pd.DataFrame, spec: SymbolSpec,
+    tick: dict[str, float | int | str] | None, *, entries_only: bool = False,
+) -> str | None:
+    """Advance the user's alignment/pullback/breakout rule without affecting XM."""
+    errors = []
+    for rule in (FINAL_RULE, *VARIANTS):
+        try:
+            now = datetime.now(UTC)
+            advance_breakout_final(
+                settings.experimental_signal_db, gateway, settings.symbol, m5, spec, now,
+                _fresh_quote(settings, tick, now),
+                max_spread_points=settings.max_spread_points,
+                slippage_points=settings.phase1_slippage_points,
+                entries_only=entries_only, rule=rule,
+            )
+        except Exception as exc:
+            errors.append(f"{rule.name}: {type(exc).__name__}: {exc}")
+    return "; ".join(errors) or None
+
+
 def run_signal_cycle(
     settings: Settings, *, track_shadow_setups: bool = False, poll_seconds: int = 60,
 ) -> dict[str, Any]:
@@ -128,6 +151,7 @@ def run_signal_cycle(
     forward_exits_error = None
     video_cross_error = None
     ema_retest_break_error = None
+    ema921_breakout_final_error = None
     profit_portfolio_error = None
     three_candle_errors: dict[str, str] = {}
     four_candle_errors: dict[str, str] = {}
@@ -187,6 +211,9 @@ def run_signal_cycle(
             except Exception as exc:  # shadow research must never stop the rest of the cycle
                 video_cross_error = f"{type(exc).__name__}: {exc}"
             ema_retest_break_error = _advance_retest(settings, gateway, all_m5, spec)
+            ema921_breakout_final_error = _advance_breakout_final(
+                settings, gateway, all_m5, spec, tick,
+            )
             for timeframe in (Timeframe.M3, Timeframe.M5, Timeframe.M15):
                 try:
                     frame = closed_m5 if timeframe == Timeframe.M5 else only_closed_bars(
@@ -355,6 +382,9 @@ def run_signal_cycle(
                         *settings.demo_portfolio_strategies,
                         *settings.shadow_portfolio_extra_strategies,
                     ) if settings.demo_portfolio_strategies else (),
+                    strategy_blocked_hours=settings.demo_portfolio_strategy_blocked_hours,
+                    loss_cooldown_minutes=settings.demo_portfolio_loss_cooldown_minutes,
+                    one_r_breakeven=settings.shadow_portfolio_one_r_breakeven_enabled,
                 )
             except (ValueError, sqlite3.Error) as exc:
                 profit_portfolio_error = str(exc)
@@ -404,6 +434,7 @@ def run_signal_cycle(
         "forward_exits_error": forward_exits_error,
         "video_cross_error": video_cross_error,
         "ema_retest_break_error": ema_retest_break_error,
+        "ema921_breakout_final_error": ema921_breakout_final_error,
         "profit_portfolio_error": profit_portfolio_error,
         "three_candle_errors": three_candle_errors,
         "four_candle_errors": four_candle_errors,
@@ -466,6 +497,11 @@ def _poll_ema_quotes(settings: Settings) -> None:
                 error = _advance_retest(settings, gateway, frame, spec, entries_only=True)
                 if error:
                     print({"ema_retest_break_error": error}, flush=True)
+                final_error = _advance_breakout_final(
+                    settings, gateway, frame, spec, tick, entries_only=True,
+                )
+                if final_error:
+                    print({"ema921_breakout_final_error": final_error}, flush=True)
 
 
 def monitor_forever(settings: Settings, *, poll_seconds: int = 60) -> None:

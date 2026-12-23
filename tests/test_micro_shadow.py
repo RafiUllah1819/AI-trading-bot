@@ -467,3 +467,22 @@ def test_ema20_three_step_qualifies_on_live_pullback_high_break() -> None:
     assert result["stop"] == 95.5
     assert result["target"] == 104.5
     assert result["context"]["execution_eligible"] is False
+
+
+def test_pullback_vwap_keeps_early_session_and_rejects_stale_data() -> None:
+    import pandas as pd
+
+    m1 = _rates(1, 99)
+    m1["time"] += 60
+    m5 = pd.DataFrame(_rates(5, 100))
+    m5["tick_volume"] = 1
+    m5.loc[0, "tick_volume"] = 1000
+    expected = (m5[["high", "low", "close"]].mean(axis=1) * m5.tick_volume).sum() / 1099
+    args = dict(now=NOW, bid=4002., ask=4002.5, timestamp_offset_seconds=0,
+                stop_floor=6., target_distance=6.)
+    result = m5_ema_vwap_m1_pullback(m1, m5, **args)
+    assert result["context"]["m5_vwap"] == round(expected, 5)
+    assert m5_ema_vwap_m1_pullback(m1, m5.iloc[:-1], **args)["reason"] == "STALE_M5_CANDLE"
+    m5["tick_volume"] = 0
+    assert m5_ema_vwap_m1_pullback(m1, m5, **args)["reason"] == "MISSING_SESSION_VOLUME"
+    assert m1_trend_pullback(m1[:-1], **args)["reason"] == "STALE_M1_CANDLE"

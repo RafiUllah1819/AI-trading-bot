@@ -41,6 +41,15 @@ PKT = ZoneInfo("Asia/Karachi")
 DUAL = "dual_rsi_m5"
 TREND = "m1_trend_pullback"
 VWAP = "m5_ema9_21_vwap_m1_pullback"
+VWAP_PROFIT_LOCK_VARIANT = "fixed_be5_lock5"
+VWAP_BE_TRIGGER_USD = 5.0
+VWAP_LOCK_TRIGGER_USD = 8.0
+VWAP_LOCK_USD = 5.0
+# Practice portfolio only. XM copies the "fixed" records, which this never changes.
+VWAP_SWING_VARIANT = "fixed_swing20_1r"
+VWAP_SWING_CANDLES = 20
+VWAP_SWING_BUFFER = 0.50
+VWAP_SWING_MIN_STOP, VWAP_SWING_MAX_STOP = 4.0, 20.0
 PLANS = {
     VWAP: ("EMA 9/21 + VWAP M1 Pullback", 15, "Original TP/SL or 10 minutes"),
     TREND: ("M1 Trend Pullback", 15, "Original TP/SL or 10 minutes"),
@@ -62,7 +71,7 @@ def _stamp(value: object) -> datetime:
 
 
 def settle_shadow_bar(
-    leg: sqlite3.Row, when: datetime, bid: tuple[float, float, float, float],
+    leg: sqlite3.Row | dict[str, Any], when: datetime, bid: tuple[float, float, float, float],
     spread: float, slip: float, duration: timedelta = MINUTE, *,
     opening_spread: float | None = None,
 ) -> tuple[str, float] | None:
@@ -86,6 +95,16 @@ def settle_shadow_bar(
         return None
     move = sign * (fill - float(leg["entry"]))
     return reason, round(move * leg["gain" if move >= 0 else "loss"], 2)
+
+
+def vwap_swing_distance(closed_m5: pd.DataFrame, side: str, entry: float) -> float:
+    """Stop distance to just past the last 20 closed M5 candles, kept within $4-20."""
+    recent = closed_m5.iloc[-VWAP_SWING_CANDLES:]
+    distance = (
+        entry - float(recent["low"].min()) if side == "BUY"
+        else float(recent["high"].max()) - entry
+    ) + VWAP_SWING_BUFFER
+    return min(VWAP_SWING_MAX_STOP, max(VWAP_SWING_MIN_STOP, distance))
 
 
 def _read_only(path: Path) -> sqlite3.Connection:
@@ -133,6 +152,7 @@ def advance_forward_exits(
                 closed TEXT, reason TEXT, pnl REAL, recovered INTEGER,
                 initial_stop REAL, breakeven_trigger_r REAL,
                 breakeven_armed INTEGER NOT NULL DEFAULT 0,
+                profit_lock_stage INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (symbol,strategy,opened,variant));
             CREATE INDEX IF NOT EXISTS forward_exits_pending
                 ON forward_exits(symbol,strategy) WHERE closed IS NULL;
@@ -141,6 +161,10 @@ def advance_forward_exits(
             CREATE TABLE IF NOT EXISTS ema915_trend_shadow_start (
                 symbol TEXT PRIMARY KEY, started TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS portfolio_be075_shadow_start (
+                symbol TEXT PRIMARY KEY, started_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS vwap_profit_lock_shadow_start (
+                symbol TEXT PRIMARY KEY, started_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS vwap_swing_exit_shadow_start (
                 symbol TEXT PRIMARY KEY, started_at TEXT NOT NULL);
         """)
         db.execute("BEGIN IMMEDIATE")
@@ -156,6 +180,10 @@ def advance_forward_exits(
             db.execute(
                 "ALTER TABLE forward_exits ADD COLUMN breakeven_armed INTEGER NOT NULL DEFAULT 0"
             )
+        if "profit_lock_stage" not in columns:
+            db.execute(
+                "ALTER TABLE forward_exits ADD COLUMN profit_lock_stage INTEGER NOT NULL DEFAULT 0"
+            )
         if settings.portfolio_breakeven_shadow_enabled:
             db.execute(
                 "INSERT OR IGNORE INTO portfolio_be075_shadow_start VALUES (?,?)",
@@ -166,6 +194,26 @@ def advance_forward_exits(
             (settings.symbol,),
         ).fetchone()
         be_started = _stamp(be_started_row[0]) if be_started_row else None
+        if settings.vwap_profit_lock_shadow_enabled:
+            db.execute(
+                "INSERT OR IGNORE INTO vwap_profit_lock_shadow_start VALUES (?,?)",
+                (settings.symbol, utc_now.isoformat()),
+            )
+        lock_started_row = db.execute(
+            "SELECT started_at FROM vwap_profit_lock_shadow_start WHERE symbol=?",
+            (settings.symbol,),
+        ).fetchone()
+        lock_started = _stamp(lock_started_row[0]) if lock_started_row else None
+        if settings.vwap_swing_exit_shadow_enabled:
+            db.execute(
+                "INSERT OR IGNORE INTO vwap_swing_exit_shadow_start VALUES (?,?)",
+                (settings.symbol, utc_now.isoformat()),
+            )
+        swing_started_row = db.execute(
+            "SELECT started_at FROM vwap_swing_exit_shadow_start WHERE symbol=?",
+            (settings.symbol,),
+        ).fetchone()
+        swing_started = _stamp(swing_started_row[0]) if swing_started_row else None
         db.execute("INSERT OR IGNORE INTO ema915_shadow_start VALUES (?,?)",
                    (settings.symbol, utc_now.isoformat()))
         trend_enabled = EMA915_TREND_1R_BE5 in settings.shadow_portfolio_extra_strategies
@@ -220,7 +268,9 @@ def advance_forward_exits(
             pending = db.execute(
                 "SELECT * FROM forward_exits WHERE symbol=? AND closed IS NULL", (settings.symbol,),
             ).fetchall()
-            busy = {row["strategy"] for row in pending}
+            # A wider swing stop can outlive the original exit. It must not delay the next entry,
+            # because XM follows those original records.
+            busy = {row["strategy"] for row in pending if row["variant"] != VWAP_SWING_VARIANT}
             if (
                 when >= started and times[index - 1] + MINUTE == when
                 and spread_points <= settings.max_spread_points
@@ -239,7 +289,7 @@ def advance_forward_exits(
                                         result["stop"], result["target"], 10))
                 if VWAP not in busy and m5_end >= 80:
                     result = m5_ema_vwap_m1_pullback(
-                        raw1.iloc[index - 99:index], raw5.iloc[m5_end - 79:m5_end], **inputs,
+                        raw1.iloc[index - 99:index], raw5.iloc[max(0, m5_end - 288):m5_end], **inputs,
                     )
                     if result["status"] == "QUALIFIED":
                         signals.append((VWAP, result["direction"], result["entry"],
@@ -273,6 +323,22 @@ def advance_forward_exits(
                         and when >= be_started
                     ):
                         variants.append(("fixed_be075", fixed_stop, fixed_target, None))
+                    if (
+                        settings.vwap_profit_lock_shadow_enabled and strategy == VWAP
+                        and lock_started is not None and when >= lock_started
+                    ):
+                        variants.append(
+                            (VWAP_PROFIT_LOCK_VARIANT, fixed_stop, fixed_target, None)
+                        )
+                    if (
+                        settings.vwap_swing_exit_shadow_enabled and strategy == VWAP
+                        and swing_started is not None and when >= swing_started
+                    ):
+                        distance = vwap_swing_distance(m5.iloc[:m5_end], side, entry)
+                        variants.append((
+                            VWAP_SWING_VARIANT, round(entry - sign * distance, spec.digits),
+                            round(entry + sign * distance, spec.digits), None,
+                        ))
                     for variant, stop, target, deadline in variants:
                         db.execute(
                             """INSERT INTO forward_exits
@@ -281,7 +347,9 @@ def advance_forward_exits(
                                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                             (settings.symbol, strategy, when.isoformat(), variant, side, entry,
                              stop, target, deadline, gain, loss, recovered, stop,
-                             PORTFOLIO_BE075_TRIGGER_R if variant == "fixed_be075" else None),
+                             PORTFOLIO_BE075_TRIGGER_R if variant == "fixed_be075" else
+                             VWAP_BE_TRIGGER_USD / cash
+                             if variant == VWAP_PROFIT_LOCK_VARIANT else None),
                         )
                 if signals:
                     pending = db.execute(
@@ -359,7 +427,14 @@ def advance_forward_exits(
                         if leg["strategy"] in (*EMA915_MODES, EMA915_TREND_1R_BE5) else None,
                     )
                 if outcome is not None:
-                    if leg["breakeven_trigger_r"] is not None and leg["breakeven_armed"]:
+                    if (
+                        leg["variant"] == VWAP_PROFIT_LOCK_VARIANT
+                        and leg["profit_lock_stage"] > 0
+                    ):
+                        reason, pnl = outcome
+                        label = "PROFIT LOCK" if leg["profit_lock_stage"] >= 2 else "BREAKEVEN"
+                        outcome = (label if reason == "SL" else reason, pnl)
+                    elif leg["breakeven_trigger_r"] is not None and leg["breakeven_armed"]:
                         reason, pnl = outcome
                         outcome = ("BREAKEVEN" if reason == "SL" else reason, pnl)
                     db.execute(
@@ -368,6 +443,32 @@ def advance_forward_exits(
                         ((when + MINUTE).isoformat(), *outcome, settings.symbol, leg["strategy"],
                          leg["opened"], leg["variant"]),
                     )
+                elif leg["variant"] == VWAP_PROFIT_LOCK_VARIANT:
+                    sign = 1 if leg["side"] == "BUY" else -1
+                    best_mark = high if sign == 1 else low + spread
+                    favorable_usd = sign * (best_mark - leg["entry"]) * leg["gain"]
+                    stage = int(leg["profit_lock_stage"])
+                    if favorable_usd >= VWAP_LOCK_TRIGGER_USD and stage < 2:
+                        protected_stop = round(
+                            leg["entry"] + sign * VWAP_LOCK_USD / leg["gain"], spec.digits,
+                        )
+                        db.execute(
+                            """UPDATE forward_exits
+                               SET stop=?,breakeven_armed=1,profit_lock_stage=2
+                               WHERE symbol=? AND strategy=? AND opened=? AND variant=?""",
+                            (protected_stop, settings.symbol, leg["strategy"], leg["opened"],
+                             leg["variant"]),
+                        )
+                    elif favorable_usd >= VWAP_BE_TRIGGER_USD and stage < 1:
+                        lock_distance = PORTFOLIO_BE075_LOCK_USD / leg["gain"]
+                        protected_stop = round(leg["entry"] + sign * lock_distance, spec.digits)
+                        db.execute(
+                            """UPDATE forward_exits
+                               SET stop=?,breakeven_armed=1,profit_lock_stage=1
+                               WHERE symbol=? AND strategy=? AND opened=? AND variant=?""",
+                            (protected_stop, settings.symbol, leg["strategy"], leg["opened"],
+                             leg["variant"]),
+                        )
                 elif leg["breakeven_trigger_r"] is not None and not leg["breakeven_armed"]:
                     sign = 1 if leg["side"] == "BUY" else -1
                     risk = sign * (leg["entry"] - leg["initial_stop"])

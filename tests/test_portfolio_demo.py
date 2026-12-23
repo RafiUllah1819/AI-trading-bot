@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
@@ -7,9 +8,81 @@ from types import SimpleNamespace
 from goldbot.config import Settings
 from goldbot.execution.portfolio_demo import (
     PORTFOLIO_DEMO_MAGIC,
+    _current_trade,
     demo_portfolio_profit_pause,
     portfolio_demo_candidates,
 )
+
+
+def _portfolio_source(
+    db: sqlite3.Connection, event_id: str, strategy: str, opened: datetime,
+    *, closed: datetime | None = None, pnl: float | None = None,
+) -> None:
+    candidate = {
+        "strategy_name": strategy, "direction": "SELL",
+        "detection_timestamp": opened.isoformat(),
+    }
+    outcome = {
+        "entry_at": opened.isoformat(), "entry_price": 100, "stop": 110, "target": 90,
+        "pnl": pnl, "status": "SL" if closed else "OPEN", "recovered": False,
+    }
+    db.execute(
+        "INSERT INTO setup_shadow_outcomes VALUES (?,?,?,?,?)",
+        (event_id, opened.isoformat(), json.dumps(candidate), json.dumps(outcome),
+         closed.isoformat() if closed else None),
+    )
+
+
+def _portfolio_source_db(path: Path) -> sqlite3.Connection:
+    db = sqlite3.connect(path)
+    db.executescript("""
+        CREATE TABLE shadow_profit_trades (
+            symbol TEXT, source_id TEXT, strategy TEXT, side TEXT, opened_at TEXT,
+            entry REAL, stop REAL, target REAL, closed_at TEXT, recovered INTEGER
+        );
+        CREATE TABLE shadow_profit_days (symbol TEXT, day TEXT, paused_at TEXT);
+        CREATE TABLE setup_shadow_outcomes (
+            event_id TEXT PRIMARY KEY, cursor_at TEXT, candidate TEXT, outcome TEXT,
+            closed_at TEXT
+        );
+    """)
+    return db
+
+
+def test_portfolio_demo_blocks_only_configured_strategy_hours(tmp_path: Path) -> None:
+    path = tmp_path / "shadow.db"
+    now = datetime(2026, 12, 22, 4, 2, tzinfo=UTC)  # 09:02 PKT
+    opened = now - timedelta(minutes=1)
+    with closing(_portfolio_source_db(path)) as db, db:
+        _portfolio_source(db, "weak-hour", "vwap", opened)
+    activated = now - timedelta(minutes=3)
+    with closing(sqlite3.connect(path)) as db:
+        db.row_factory = sqlite3.Row
+        assert _current_trade(db, "GOLD", ("vwap",), now, activated, set()) is not None
+        assert _current_trade(
+            db, "GOLD", ("vwap",), now, activated, set(),
+            strategy_blocked_hours={"vwap": (9,)},
+        ) is None
+
+
+def test_portfolio_demo_waits_after_a_loss_before_opposite_entry(tmp_path: Path) -> None:
+    path = tmp_path / "shadow.db"
+    start = datetime(2026, 12, 22, 4, tzinfo=UTC)
+    now = start + timedelta(minutes=21)
+    with closing(_portfolio_source_db(path)) as db, db:
+        _portfolio_source(
+            db, "loss", "vwap", start + timedelta(minutes=1),
+            closed=start + timedelta(minutes=10), pnl=-15,
+        )
+        _portfolio_source(db, "reversal", "trend", start + timedelta(minutes=20))
+    with closing(sqlite3.connect(path)) as db:
+        db.row_factory = sqlite3.Row
+        selected = _current_trade(db, "GOLD", ("vwap", "trend"), now, start, set())
+        assert selected is not None and selected["source_id"] == "signal:reversal"
+        assert _current_trade(
+            db, "GOLD", ("vwap", "trend"), now, start, set(),
+            loss_cooldown_minutes=30,
+        ) is None
 
 
 def test_portfolio_demo_uses_the_selected_strategy_and_shadow_pause(tmp_path: Path) -> None:

@@ -195,7 +195,7 @@ def test_the_stop_goes_past_support_or_resistance_and_the_target_is_one_to_one(
 ) -> None:
     config, mt5 = structured(tmp_path), ExitBroker(0, 0.0, best=0.0, body=1.0)
     mt5.positions.clear()
-    mt5.bid, mt5.ask = 3600.0, 3600.2
+    mt5.bid, mt5.ask = (3599.8, 3600.0) if side == "BUY" else (3600.0, 3600.2)
     mt5.m5 = [{"time": CLOSED_CANDLE - 300 * i, "open": 3600.0, "close": 3600.0, "spread": 30,
                "high": high if i == 5 else 3600.1, "low": low if i == 5 else 3599.9}
               for i in range(19, -1, -1)]
@@ -221,18 +221,36 @@ def test_without_enough_candles_it_refuses_to_guess_a_stop(tmp_path: Path) -> No
         apply_structure_levels(structured(tmp_path), [pick()], mt5=mt5)
 
 
+def m1_structure(mt5: ExitBroker, side: int, lock: float) -> None:
+    """Closed M1 bars whose buffered swing locks exactly ``lock`` dollars."""
+    sign = 1 if side == 0 else -1
+    boundary = ENTRY + sign * (lock + 0.3)  # current spread is the larger buffer
+    mt5.m1 = [
+        {
+            "time": CLOCK - (16 - index) * 60,
+            "open": boundary + sign * 0.25,
+            "high": boundary + (0.5 if sign == 1 else 0.0),
+            "low": boundary - (0.0 if sign == 1 else 0.5),
+            "close": boundary + sign * 0.25,
+            "spread": 30,
+        }
+        for index in range(1, 16)
+    ]
+
+
 @pytest.mark.parametrize("side", [0, 1])
-@pytest.mark.parametrize(("strategy", "lock"), [(ORB, 6.2), (TREND, 6.2), (VWAP, 6.2)])
-def test_at_seven_dollars_every_strategy_locks_profit(
-    tmp_path: Path, strategy: str, lock: float, side: int,
+@pytest.mark.parametrize("strategy", [ORB, TREND, VWAP])
+def test_after_five_dollars_every_strategy_uses_the_m1_structure_trail(
+    tmp_path: Path, strategy: str, side: int,
 ) -> None:
     config = structured(tmp_path, strategy)
     mt5, sign = ExitBroker(side, 7.2, best=7.2, body=1.0), 1 if side == 0 else -1
+    m1_structure(mt5, side, 2.0)
     [step] = run(config, mt5)
-    assert (step["step"], step["status"]) == ("PROFIT_LOCK", "PROTECTED")
+    assert (step["step"], step["status"]) == ("STRUCTURE_TRAIL", "PROTECTED")
     [order] = mt5.sent
     assert (order["sl"], order["tp"]) == (
-        pytest.approx(ENTRY + sign * lock), ENTRY + sign * 15,
+        pytest.approx(ENTRY + sign * 2.0), ENTRY + sign * 15,
     )
     mt5.positions[0].sl = order["sl"]
     mt5.sent.clear()
@@ -245,37 +263,44 @@ def price_at(mt5: ExitBroker, side: int, profit: float) -> None:
 
 
 @pytest.mark.parametrize("side", [0, 1])
-@pytest.mark.parametrize(("strategy", "locks"), [
-    (TREND, [5.9, 6.0, 7.4, None, None, 9.0]),
-    (VWAP, [5.9, 6.0, 7.4, None, None, 9.0]),
-])
-def test_the_stop_follows_one_dollar_behind_and_never_moves_back(
-    tmp_path: Path, strategy: str, locks: list[float | None], side: int,
+@pytest.mark.parametrize("strategy", [TREND, VWAP])
+def test_the_structure_trail_advances_but_never_moves_back(
+    tmp_path: Path, strategy: str, side: int,
 ) -> None:
     config, sign = structured(tmp_path, strategy), 1 if side == 0 else -1
-    mt5, peaks = ExitBroker(side, 0.0, best=0.0, body=1.0), {}
-    for profit, lock in zip([6.9, 7.0, 8.4, 7.6, 8.43, 10.0], locks, strict=True):
-        price_at(mt5, side, profit)
+    mt5, peaks = ExitBroker(side, 7.2, best=7.2, body=1.0), {}
+    for structure_lock, expected in zip(
+        [1.0, 2.0, 3.0, 2.5, 4.0], [1.0, 2.0, 3.0, None, 4.0], strict=True,
+    ):
+        m1_structure(mt5, side, structure_lock)
         mt5.sent.clear()
         manage_portfolio_exits(config, mt5=mt5, now=NOW, peaks=peaks)
-        if lock is None:
-            assert mt5.sent == [], profit
+        if expected is None:
+            assert mt5.sent == [], structure_lock
             continue
         [order] = mt5.sent
-        assert order["sl"] == pytest.approx(ENTRY + sign * lock)
+        assert order["sl"] == pytest.approx(ENTRY + sign * expected)
         assert order["tp"] == ENTRY + sign * 15
         mt5.positions[0].sl = order["sl"]
 
 
-@pytest.mark.parametrize(("profit", "lock"), [(6.2, 5.2), (4.6, 4.0), (3.9, None), (-2.0, None)])
-def test_a_missed_move_is_retried_at_a_price_the_broker_accepts(
-    tmp_path: Path, profit: float, lock: float | None,
+@pytest.mark.parametrize(
+    ("profit", "expected"), [(6.2, 2.0), (2.4, 2.0), (1.9, None), (-2.0, None)],
+)
+def test_structure_trail_is_only_sent_while_the_market_can_accept_it(
+    tmp_path: Path, profit: float, expected: float | None,
 ) -> None:
     mt5 = ExitBroker(0, profit, best=8.0, body=1.0)  # $8 was seen, but SL is still the first one
+    m1_structure(mt5, 0, 2.0)
     manage_portfolio_exits(structured(tmp_path, TREND), mt5=mt5, now=NOW, peaks={901: 8.0})
     assert [order["sl"] for order in mt5.sent] == (
-        [] if lock is None else [pytest.approx(ENTRY + lock)]
+        [] if expected is None else [pytest.approx(ENTRY + expected)]
     )
+
+
+def test_structure_trail_waits_when_closed_m1_history_is_incomplete(tmp_path: Path) -> None:
+    mt5 = ExitBroker(0, 7.2, best=7.2, body=1.0)
+    assert run(structured(tmp_path, TREND), mt5) == []
 
 
 @pytest.mark.parametrize(("profit", "reward"), [(4.9, 15.0), (3.5, 4.0)])
@@ -333,3 +358,34 @@ def test_a_signal_strategy_keeps_its_own_expiry(
     mt5 = ExitBroker(1, 2.0, best=2.0, body=1.0)
     close_finished_portfolio_positions(config, mt5=mt5, now=NOW)
     assert len(mt5.sent) == closes
+
+@pytest.mark.parametrize("side", ["BUY", "SELL"])
+@pytest.mark.parametrize(("drift", "distance", "failure"), [
+    (0.01, 10.0, None),
+    (0.45, 20.0, "portfolio quote exceeds structure stop cap"),
+    (0.0, 20.0, None),
+    (-0.2, 10.0, None),
+])
+def test_portfolio_checks_the_order_quote_before_reserving(
+    tmp_path: Path, side: str, drift: float, distance: float, failure: str | None,
+) -> None:
+    config = structured(tmp_path)
+    broker = ExitBroker(0, 0.0, best=0.0, body=1.0)
+    broker.positions.clear()
+    sign = 1 if side == "BUY" else -1
+    price = ENTRY + sign * drift
+    broker.bid, broker.ask = (price - 0.2, price) if sign == 1 else (price, price + 0.2)
+    plan = {**pick(), "direction": side, "entry": ENTRY, "reward_risk": 1.0,
+            "stop_loss": ENTRY - sign * distance, "take_profit": ENTRY + sign * distance}
+    result = attempt_demo_execution(config, [plan], mt5=broker, now=NOW)
+    if failure:
+        assert result.details["skip_reasons"] == {failure: 1}
+        assert not broker.sent
+        # A safe retry must still be possible for the same event.
+        broker.bid, broker.ask = (3599.8, ENTRY) if sign == 1 else (ENTRY, 3600.2)
+        result = attempt_demo_execution(config, [plan], mt5=broker, now=NOW)
+    assert result.status == "FILLED"
+    [order] = broker.sent
+    assert (order["sl"], order["tp"]) == (plan["stop_loss"], plan["take_profit"])
+    assert result.details["quote_below_one_to_one"] is (drift > 0 and failure is None)
+    assert result.details["quoted_stop_distance"] <= 20.0

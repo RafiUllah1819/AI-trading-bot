@@ -202,3 +202,38 @@ def test_exit_variants_keep_entry_and_stop_but_change_only_the_target() -> None:
     assert near.target == pytest.approx(base.entry + 0.75 * risk)
     assert trail.target == pytest.approx(base.entry + 20 * risk)
     assert near.expected_holding_bars == base.expected_holding_bars
+
+
+@pytest.mark.parametrize("bullish", [True, False])
+def test_m15_rejects_extended_close_and_allows_new_pullback(bullish: bool) -> None:
+    row = _row(bullish=bullish)
+    strategy = IntradayMomentumStrategy("M15")
+    row["m15_atr_14"] = 0.25
+    blocked = strategy.evaluate(row, MarketRegime.UNCERTAIN, ())
+    assert not blocked.accepted
+    assert "2.000 ATR" in blocked.rejection_reasons[0]
+    assert IntradayMomentumStrategy("M30").evaluate(row, MarketRegime.UNCERTAIN, ()).accepted
+    row["m15_atr_14"] = 0.26
+    assert strategy.evaluate(row, MarketRegime.UNCERTAIN, ()).accepted
+
+
+def test_dec22_extended_sell_is_rejected_by_feed() -> None:
+    from datetime import UTC, datetime
+
+    from goldbot.experimental.feed import _serialize_candidate
+
+    row = _row(bullish=False)
+    row.update(pd.Series(dict(
+        m15_close=3571.89, m15_ema_20=3589.351, m15_ema_50=3598.798,
+        m15_macd_hist=-0.734, m15_rsi_14=28.209, m15_adx_14=19.006,
+        m15_atr_14=6.731, m15_swing_high_5=3593.62,
+    )))
+    decision = datetime(2026, 12, 22, 13, tzinfo=UTC)
+    candidate = IntradayMomentumStrategy("M15").evaluate(row, MarketRegime.TRENDING_DOWN, ())
+    signal = _serialize_candidate(
+        candidate, pipeline="INTRADAY_OPTIONAL_H1", timeframe="M15",
+        decision_time=pd.Timestamp(decision), now=decision,
+    )
+    assert signal.direction == "SELL"
+    assert signal.qualification_status == "REJECTED"
+    assert "2.594 ATR" in signal.rejection_reasons[0]

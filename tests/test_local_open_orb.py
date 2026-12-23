@@ -28,7 +28,7 @@ def _table(day: str) -> pd.DataFrame:
     times = pd.date_range(f"{day} 13:00", f"{day} 17:00", freq="5min", tz="UTC")
     rows = []
     for stamp in times:
-        high, low = (101.0, 100.0) if _utc(f"{day} 14:30") <= stamp < _utc(f"{day} 15:00") else (
+        high, low = (101.0, 100.0) if _utc(f"{day} 14:30") < stamp <= _utc(f"{day} 15:00") else (
             (110.0, 109.0) if stamp >= _utc(f"{day} 15:05") else (105.0, 104.0)
         )
         rows.append({
@@ -63,3 +63,14 @@ def test_local_open_strategy_reads_its_own_range_columns() -> None:
     assert local.strategy_id == "m5_opening_range_breakout_local_open"
     assert local.direction == Decision.BUY
     assert legacy.direction is None
+
+
+def test_range_uses_six_closes_after_open_and_rejects_missing_bar() -> None:
+    bars = _table("2026-12-14")
+    bars.loc[0, "high"] = 999
+    bars.loc[6, "high"] = 125
+    result = attach_intraday_state(bars)
+    assert not result.loc[6, "opening_range_active"]
+    assert result.loc[7, "opening_range_high"] == 125
+    bars.loc[3, "decision_time"] = bars.loc[2, "decision_time"]
+    assert not attach_intraday_state(bars).loc[7, "opening_range_active"]

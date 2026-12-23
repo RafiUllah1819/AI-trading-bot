@@ -782,7 +782,9 @@ def m1_trend_pullback(
     atr = _atr(closed).iloc[-1]
     direction: str | None = None
     reason = "NO_EMA_PULLBACK_RECLAIM"
-    if ema20.iloc[-1] > ema50.iloc[-1] and float(bar.low) <= ema20.iloc[-1] < float(bar.close):
+    if now - bar.available_at >= pd.Timedelta(minutes=1):
+        reason = "STALE_M1_CANDLE"
+    elif ema20.iloc[-1] > ema50.iloc[-1] and float(bar.low) <= ema20.iloc[-1] < float(bar.close):
         direction, reason = "BUY", "bullish EMA20 pullback reclaimed"
     elif ema20.iloc[-1] < ema50.iloc[-1] and float(bar.high) >= ema20.iloc[-1] > float(bar.close):
         direction, reason = "SELL", "bearish EMA20 pullback rejected"
@@ -919,6 +921,9 @@ def m5_ema_vwap_m1_pullback(
             expiry_seconds=60,
             context={},
         )
+    # VWAP needs the entire UTC session. Preserve the original EMA warm-up.
+    session_bars = m5
+    m5 = m5.tail(79)
     m1_close = m1["close"].astype(float)
     m5_close = m5["close"].astype(float)
     m1_ema9 = m1_close.ewm(span=9, adjust=False).mean()
@@ -929,22 +934,30 @@ def m5_ema_vwap_m1_pullback(
     m1_atr = float(_atr(m1).iloc[-1])
     bar = m1.iloc[-1]
     latest_m5 = m5.iloc[-1]
-    typical = (m5["high"].astype(float) + m5["low"].astype(float) + m5_close) / 3
+    session_bars = session_bars.loc[session_bars["time"] >= latest_m5.time.floor("D")]
+    typical = session_bars[["high", "low", "close"]].astype(float).mean(axis=1)
     volume = (
-        m5["tick_volume"].astype(float).clip(lower=0)
-        if "tick_volume" in m5.columns
-        else pd.Series(1.0, index=m5.index)
+        session_bars["tick_volume"].astype(float).clip(lower=0)
+        if "tick_volume" in session_bars.columns
+        else pd.Series(1.0, index=session_bars.index)
     )
-    session = pd.to_datetime(m5["time"], utc=True).dt.floor("D")
-    cumulative_volume = volume.groupby(session).cumsum().replace(0, pd.NA)
-    vwap = float(((typical * volume).groupby(session).cumsum() / cumulative_volume).iloc[-1])
+    total_volume = float(volume.sum())
+    vwap = float((typical * volume).sum() / total_volume) if total_volume else None
     prior = m5.iloc[-21:-1]
     support = float(prior["low"].min())
     resistance = float(prior["high"].max())
     direction: str | None = None
     reason = "M5_EMA_VWAP_TREND_NOT_CONFIRMED"
-    m5_buy = m5_ema9.iloc[-1] > m5_ema21.iloc[-1] and float(latest_m5.close) > vwap
-    m5_sell = m5_ema9.iloc[-1] < m5_ema21.iloc[-1] and float(latest_m5.close) < vwap
+    m5_buy = m5_sell = False
+    if now - bar.available_at >= pd.Timedelta(minutes=1):
+        reason = "STALE_M1_CANDLE"
+    elif now - latest_m5.available_at >= pd.Timedelta(minutes=5):
+        reason = "STALE_M5_CANDLE"
+    elif vwap is None:
+        reason = "MISSING_SESSION_VOLUME"
+    else:
+        m5_buy = m5_ema9.iloc[-1] > m5_ema21.iloc[-1] and float(latest_m5.close) > vwap
+        m5_sell = m5_ema9.iloc[-1] < m5_ema21.iloc[-1] and float(latest_m5.close) < vwap
     if (
         m5_buy
         and float(bar.low) <= m1_ema9.iloc[-1]
@@ -990,7 +1003,7 @@ def m5_ema_vwap_m1_pullback(
         context={
             "m5_ema9": round(float(m5_ema9.iloc[-1]), 5),
             "m5_ema21": round(float(m5_ema21.iloc[-1]), 5),
-            "m5_vwap": round(vwap, 5),
+            "m5_vwap": round(vwap, 5) if vwap is not None else None,
             "m5_support": support,
             "m5_resistance": resistance,
             "source_m1_bar": pd.Timestamp(bar.available_at).isoformat(),

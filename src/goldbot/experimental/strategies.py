@@ -10,20 +10,35 @@ from goldbot.phase2.domain import MarketRegime, StrategyCandidate, StructureEven
 from goldbot.phase2.strategies import IndependentStrategy, primary_value
 
 
+def _momentum_check(row: pd.Series) -> tuple[Decision | None, list[str]]:
+    names = ("close", "ema_20", "ema_50", "macd_hist", "rsi_14", "adx_14")
+    values = [primary_value(row, name) for name in names]
+    missing = [name for name, value in zip(names, values, strict=True) if not np.isfinite(value)]
+    if missing:
+        return None, ["missing indicator data: " + ", ".join(missing)]
+    close, ema20, ema50, macd, rsi, adx = values
+    if close > ema20 > ema50:
+        side, lower, upper = Decision.BUY, 52, 72
+    elif close < ema20 < ema50:
+        side, lower, upper = Decision.SELL, 28, 48
+    else:
+        return None, ["close and EMA20/50 do not align"]
+    reasons = []
+    if (macd <= 0 if side == Decision.BUY else macd >= 0):
+        reasons.append(f"MACD histogram does not confirm {side.value}")
+    if not lower <= rsi <= upper:
+        reasons.append(f"RSI outside {lower}–{upper} for {side.value}")
+    if adx < 18:
+        reasons.append("ADX below 18")
+    return (None if reasons else side), reasons
+
+
 def momentum_direction(row: pd.Series) -> Decision | None:
     """Return closed-primary-candle momentum without consulting H1/H4."""
-    values = [
-        primary_value(row, name)
-        for name in ("close", "ema_20", "ema_50", "macd_hist", "rsi_14", "adx_14")
-    ]
-    if not all(np.isfinite(value) for value in values):
-        return None
-    close, ema20, ema50, macd, rsi, adx = values
-    if close > ema20 > ema50 and macd > 0 and 52 <= rsi <= 72 and adx >= 18:
-        return Decision.BUY
-    if close < ema20 < ema50 and macd < 0 and 28 <= rsi <= 48 and adx >= 18:
-        return Decision.SELL
-    return None
+    return _momentum_check(row)[0]
+
+
+M15_EXTENSION_LIMIT_ATR = 2.0
 
 
 class IntradayMomentumStrategy(IndependentStrategy):
@@ -43,12 +58,20 @@ class IntradayMomentumStrategy(IndependentStrategy):
         events: tuple[StructureEvent, ...],
     ) -> StrategyCandidate:
         del events
-        direction = momentum_direction(row)
-        rejections = (
-            []
-            if direction is not None
-            else [f"closed {self.timeframe} momentum conditions are incomplete"]
-        )
+        direction, failures = _momentum_check(row)
+        rejections = [f"closed {self.timeframe} {reason}" for reason in failures]
+        conditions = (f"{self.timeframe} momentum closes with trend",)
+        if self.strategy_id == "m15_momentum_optional_h1":
+            conditions += (f"M15 close less than {M15_EXTENSION_LIMIT_ATR:.2f} ATR from EMA20",)
+            atr = primary_value(row, "atr_14")
+            if direction is not None and np.isfinite(atr) and atr > 0:
+                distance = abs(primary_value(row, "close") - primary_value(row, "ema_20"))
+                if distance >= M15_EXTENSION_LIMIT_ATR * atr:
+                    rejections.append(
+                        f"M15 {direction.value} skipped: close is {distance / atr:.3f} ATR "
+                        f"from EMA20 (limit {M15_EXTENSION_LIMIT_ATR:.2f}). "
+                        "Wait for a new M15 close closer to EMA20."
+                    )
         return self._proposal(
             row,
             regime,
@@ -60,7 +83,7 @@ class IntradayMomentumStrategy(IndependentStrategy):
                 f"closed {self.timeframe} MACD, RSI and ADX momentum",
                 "H1/H4 alignment is a warning, not an entry gate",
             ),
-            conditions=(f"{self.timeframe} momentum closes with trend",),
+            conditions=conditions,
             invalidation=(f"{self.timeframe} closes through EMA50 or the proposed ATR/swing stop",),
             rejections=rejections,
             holding_bars=16 if self.timeframe == "M15" else 8,

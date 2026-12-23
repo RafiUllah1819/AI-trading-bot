@@ -3,8 +3,8 @@
 1. CROSS: EMA 9 closes above the other line. No entry.
 2. PULLBACK: price makes a high clear of EMA 9, then comes back and touches a line. No entry.
 3. BREAK: a candle closes above the highest high since the cross.
-4. RETEST: the first time price touches either line again, enter at that tick's price. It does not
-   wait for a candle to close. One entry per cross.
+4. RETEST: EMA 9/21 requires a directional close back past EMA9 on the touch candle.
+   VWAP uses the first touch tick. One entry per cross.
 5. SL $0.50 past the last 20 candles' low, $4 to $20 away. TP the same distance. Once the trade has
    been $7 up, the SL follows $1 behind its best profit and never below +$4. No time limit.
 
@@ -52,7 +52,7 @@ class Rule:
     name: str  # the strategy's name everywhere else
     table: str  # its tables are called this, plus _trades and _state
     source: str  # marks its trades in the practice portfolio
-    line: Literal["EMA21", "VWAP"]
+    line: Literal["EMA21", "EMA15", "VWAP"]
 
     @property
     def trades(self) -> str:
@@ -179,7 +179,7 @@ def _tables(
 
 def _settle(
     db: sqlite3.Connection, row: sqlite3.Row, gateway: ReadOnlyMT5Gateway, spec: SymbolSpec,
-    now: datetime, slippage: float, rule: Rule = EMA_RULE,
+    now: datetime, slippage: float, rule: Rule = EMA_RULE, *, trail: bool = True,
 ) -> bool:
     """Replay new ticks for the open trade. True once it has ended."""
     start = datetime.fromisoformat(row["cursor"])
@@ -207,7 +207,7 @@ def _settle(
                 peak = max(peak, sign * (mark - entry))
             looked_at += LOOK_EVERY * ((at - looked_at) // LOOK_EVERY)
         mark = bid if sign == 1 else ask
-        locked = locked_profit(peak, reward)
+        locked = locked_profit(peak, reward) if trail else None
         stop = row["stop"] if locked is None else entry + sign * locked
         if sign * (mark - stop) <= 0:
             closed, exit_price = at, mark - sign * slippage
@@ -229,10 +229,17 @@ def _settle(
     return closed is not None
 
 
+def confirms_retest(sign: int, opening: float, close: float, fast: float, slow: float) -> bool:
+    """The touching candle must reject the average with the trend still intact."""
+    return (sign * (close - opening) > 0 and sign * (close - fast) > 0
+            and sign * (fast - slow) > 0)
+
+
 def _first_touch(
     gateway: ReadOnlyMT5Gateway, symbol: str, setup: Waiting, candle: datetime, now: datetime,
+    *, confirmed: bool = False,
 ) -> tuple[datetime, float, float] | None:
-    """The first tick of this candle that reached the line, as time, bid and ask."""
+    """First valid tick after confirmation, or the first line touch for immediate entries."""
     end = candle + CANDLE
     ticks = gateway.ticks(symbol, candle, min(now, end), allow_empty=True)
     if ticks.empty:
@@ -241,7 +248,8 @@ def _first_touch(
     for at, bid, ask in ticks.sort_values("time", kind="stable")[
         ["time", "bid", "ask"]
     ].itertuples(index=False, name=None):
-        if candle <= at < end and 0 < bid <= ask and sign * (bid - setup.level) <= 0:
+        if (candle <= at < end and at <= now and 0 < bid <= ask
+                and (confirmed or sign * (bid - setup.level) <= 0)):
             return at.to_pydatetime().astimezone(UTC), float(bid), float(ask)
     return None
 
@@ -250,6 +258,7 @@ def advance_ema_retest_break(
     path: Path, gateway: ReadOnlyMT5Gateway, symbol: str, m5: pd.DataFrame, spec: SymbolSpec,
     now: datetime, *, max_spread_points: float, slippage_points: float,
     entries_only: bool = False, rule: Rule = EMA_RULE,
+    confirm_ema_close: bool = True,
 ) -> None:
     """Settle the open trade, then open a new one if price has touched a line.
 
@@ -275,12 +284,15 @@ def advance_ema_retest_break(
             f"SELECT last_candle FROM {rule.state} WHERE symbol=?", (symbol,),
         ).fetchone()[0]
         touch = None
+        confirmed = rule == EMA_RULE and confirm_ema_close
         for row in (-2, -1):
             candle = pd.Timestamp(m5["time"].iloc[row]).to_pydatetime()
             if not candle < now <= candle + CANDLE + MAX_ENTRY_DELAY or (
                 handled is not None and datetime.fromisoformat(handled) >= candle
             ):
                 continue  # too old, or this candle's touch was already dealt with
+            if confirmed and now < candle + CANDLE:
+                continue
             setup = waiting_retest(m5.iloc[:row], rule)
             if setup is None:
                 continue
@@ -289,7 +301,16 @@ def advance_ema_retest_break(
             sign = 1 if setup.side == "BUY" else -1
             if sign * (float(m5["low" if sign == 1 else "high"].iloc[row]) - setup.level) > 0:
                 continue  # not touched
-            touch = _first_touch(gateway, symbol, setup, candle, now)
+            trigger = candle
+            if confirmed:
+                prices = m5["close"].iloc[:len(m5) + row + 1].astype(float)
+                if not confirms_retest(
+                    sign, float(m5["open"].iloc[row]), float(prices.iloc[-1]),
+                    float(ema(prices, 9).iloc[-1]), float(ema(prices, 21).iloc[-1]),
+                ):
+                    continue
+                trigger = candle + CANDLE
+            touch = _first_touch(gateway, symbol, setup, trigger, now, confirmed=confirmed)
             break
         if touch is None or setup is None:
             return  # no touch, or its tick has not arrived yet and the next look tries again
@@ -299,6 +320,8 @@ def advance_ema_retest_break(
         ).fetchone()[0]
         # One trade at a time: a touch while the previous one was open is skipped, not missed.
         free = busy is None and (ended is None or datetime.fromisoformat(ended) < at)
+        if confirmed and ended is not None and datetime.fromisoformat(ended) >= candle:
+            free = False
         tradable = now - at <= MAX_ENTRY_DELAY and (
             ask - bid <= max_spread_points * spec.point + 1e-9
         )
@@ -309,7 +332,7 @@ def advance_ema_retest_break(
                 db.execute(f"""INSERT INTO {rule.trades}
                     (symbol,opened,side,confirmed_at,entry,stop,target,cursor,looked_at)
                     VALUES (?,?,?,?,?,?,?,?,?)""",
-                           (symbol, _stamp(at), setup.side, _stamp(candle), entry,
+                           (symbol, _stamp(at), setup.side, _stamp(trigger), entry,
                             round(entry - sign * risk, spec.digits),
                             round(entry + sign * risk, spec.digits), _stamp(at), _stamp(at)))
             db.execute(f"UPDATE {rule.state} SET last_candle=?,missed=missed+? WHERE symbol=?",

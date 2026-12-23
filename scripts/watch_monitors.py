@@ -134,8 +134,11 @@ def failing_cycles(text: str, name: str) -> tuple[bool, str]:
         cycles = [line for line in text.splitlines() if line.startswith("{'")]
         bad = ["'monitor_error'" in line[:20] for line in cycles[-3:]]
     else:
-        cycles = text.split("\n{")[1:]
+        cycles = ("\n" + text).split("\n{")[1:]
         bad = [part.lstrip().startswith('"error"') for part in cycles[-3:]]
+    # MT5 login failures often occur only once on resume. Rich wraps long lines.
+    if bad and bad[-1] and "authorization failed" in " ".join(cycles[-1].lower().split()):
+        return True, "MT5 authorization failed. Check the demo login and connection."
     failed = len(bad) == 3 and all(bad)
     if not failed:
         return False, ""

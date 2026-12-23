@@ -3,7 +3,8 @@
 All strategies (``demo_portfolio_structure_exits_enabled``):
 1. SL goes $0.50 past the low or high of the last 20 closed M5 candles, $4 to $20 from the entry.
 2. TP is 1:1 of that SL.
-3. Once the trade has been $5 in profit, SL follows $1 behind its best profit, never below +$4.
+3. Once the trade has been $5 in profit, SL trails the last five closed M1 candles with a
+   spread/0.20-ATR buffer. It moves only when that structure is already beyond entry.
 4. After the trade has reached $5, a confirmed hard M5 reversal closes it while profit remains.
 The copy then ends by its own SL or TP, or at the strategy's time limit, not with its shadow trade.
 
@@ -29,9 +30,12 @@ from goldbot.experimental.forward_exits import VWAP
 LEVEL_CANDLES = 20
 LEVEL_BUFFER = 0.50
 MINIMUM_STOP, MAXIMUM_STOP = 4.0, 20.0
-LOCK_FROM, LOCK_FLOOR = 5.0, 4.0
-FOLLOW_GAP = 1.0
+LOCK_FROM = 5.0
 LOCK_STEP = 0.05  # smaller improvements are not worth an order to the broker
+M1_TRAIL_CANDLES = 5
+M1_ATR_CANDLES = 14
+M1_TRAIL_ATR_BUFFER = 0.20
+M1_MINIMUM_LOCK = 0.50
 ARM_PROFIT = 5.0
 MINIMUM_PROFIT = 0.50
 CANDLE_BODY_ATR = 0.3
@@ -50,6 +54,40 @@ def _closed_m5(mt5: Any, symbol: str, count: int, clock: float) -> list[Any]:
     return [
         bar for bar in (() if rows is None else rows) if int(bar["time"]) + CANDLE_SECONDS <= clock
     ][-count:]
+
+
+def _closed_m1(mt5: Any, symbol: str, count: int, clock: float) -> list[Any]:
+    rows = mt5.copy_rates_from_pos(symbol, mt5.TIMEFRAME_M1, 0, count + 2)
+    return [
+        bar for bar in (() if rows is None else rows) if int(bar["time"]) + 60 <= clock
+    ][-count:]
+
+
+def _m1_structure_lock(
+    mt5: Any, symbol: str, position: Any, sign: int, clock: float,
+) -> float | None:
+    """Profit locked by a causal M1 swing trail, or None until structure is usable."""
+    count = M1_ATR_CANDLES + 1
+    closed = _closed_m1(mt5, symbol, count, clock)
+    info, tick = mt5.symbol_info(symbol), mt5.symbol_info_tick(symbol)
+    if len(closed) < count or info is None or tick is None:
+        return None
+    ranges = [
+        max(float(bar["high"]), float(before["close"]))
+        - min(float(bar["low"]), float(before["close"]))
+        for before, bar in zip(closed, closed[1:], strict=False)
+    ]
+    atr = sum(ranges) / len(ranges)
+    spread = max(0.0, float(tick.ask) - float(tick.bid))
+    buffer = max(spread, M1_TRAIL_ATR_BUFFER * atr)
+    recent = closed[-M1_TRAIL_CANDLES:]
+    stop = (
+        min(float(bar["low"]) for bar in recent) - buffer
+        if sign == 1
+        else max(float(bar["high"]) for bar in recent) + buffer
+    )
+    lock = sign * (stop - float(position.price_open))
+    return lock if lock >= M1_MINIMUM_LOCK else None
 
 
 def apply_structure_levels(
@@ -209,8 +247,7 @@ def manage_portfolio_exits(
                 })
                 continue
         if structure and peaks[ticket] >= LOCK_FROM < reward:
-            # The current profit caps it, so a move that failed at the top can still be retried.
-            lock = max(LOCK_FLOOR, min(peaks[ticket], profit) - FOLLOW_GAP)
-            if locked + LOCK_STEP <= lock < profit:
-                protect("PROFIT_LOCK", lock, target)
+            lock = _m1_structure_lock(mt5, settings.symbol, position, sign, clock)
+            if lock is not None and locked + LOCK_STEP <= lock < profit:
+                protect("STRUCTURE_TRAIL", lock, target)
     return watched, results

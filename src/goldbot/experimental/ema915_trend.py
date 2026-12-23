@@ -10,7 +10,7 @@ import pandas as pd
 from goldbot.features.indicators import adx, atr, ema, ema_crossovers
 
 EMA915_TREND_1R_BE5 = "m5_ema9_15_trend_1r_be5"
-EMA915_TREND_BE_TRIGGER_USD = 5.0
+EMA915_TREND_BE_TRIGGER_USD = 10.0  # was 5.0 until 22 Dec 2026 (user moved it after the M1 check)
 M5 = timedelta(minutes=5)
 
 

@@ -267,3 +267,14 @@ def test_the_port_check_tells_open_from_closed() -> None:
         port = server.getsockname()[1]
         assert watch.answers(port)
     assert not watch.answers(port)
+
+
+def test_one_wrapped_login_error_alerts_then_clears() -> None:
+    error = """{
+  "error": "ValueError: MT5 initialize failed: (-6, 'Terminal: Authorization
+failed')"
+}"""
+    failed, message = watch.failing_cycles(error, DEMO)
+    assert failed and "demo login" in message
+    assert watch.failing_cycles(error + '\n{"status":"SKIPPED"}', DEMO) == (False, "")
+    assert watch.failing_cycles("{'monitor_error': 'Authorization failed'}", SIGNAL)[0]

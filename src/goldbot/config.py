@@ -24,12 +24,26 @@ class Settings(BaseSettings):
     demo_portfolio_breakeven_enabled: bool = False
     # Pakistan hours (0-23) in which the XM portfolio route opens nothing. Shadow records all hours.
     demo_portfolio_blocked_hours: tuple[int, ...] = Field(default_factory=tuple)
+    # Per-strategy Pakistan entry hours excluded from the practice portfolio and its XM follower.
+    # Source shadow journals still record these hours so the evidence can be re-evaluated.
+    demo_portfolio_strategy_blocked_hours: dict[str, tuple[int, ...]] = Field(
+        default_factory=dict,
+    )
+    # After a portfolio loss, ignore new entries briefly so an immediate opposite signal cannot
+    # turn one whipsaw into two losses. Zero preserves the legacy behavior.
+    demo_portfolio_loss_cooldown_minutes: int = Field(default=0, ge=0, le=240)
     # XM copies of M5 EMA/VWAP: close on a candle reversal in profit, and run past 1:1.
     demo_vwap_reversal_exit_enabled: bool = False
     # All XM portfolio copies: SL at support/resistance, TP 1:1, and profit protection from +$5.
     demo_portfolio_structure_exits_enabled: bool = False
     # Forward-only shadow A/B test; never changes the original journal or submits an order.
     portfolio_breakeven_shadow_enabled: bool = False
+    # M5 EMA/VWAP practice exit: BE at +$5, lock +$5 at +$8; never used by XM.
+    vwap_profit_lock_shadow_enabled: bool = False
+    # Practice portfolio only, M5 EMA/VWAP: SL behind the last 20 M5 candles, TP 1:1, no lock.
+    vwap_swing_exit_shadow_enabled: bool = False
+    # Practice portfolio only, every strategy: TP as far as the SL, breakeven at 75% of the way.
+    shadow_portfolio_one_r_breakeven_enabled: bool = False
     # Strategy names the shadow portfolio may admit and the demo follower may mirror.
     # Their order is the demo's priority when several enter together.
     # Empty keeps the original behavior (every portfolio source is eligible).

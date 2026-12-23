@@ -72,6 +72,21 @@ _cache_lock = Lock()
 _cache_value: dict[str, Any] | None = None
 _cache_time = 0.0
 _DASHBOARD_QUOTE_MAX_AGE_SECONDS = 180
+# MT5 gives this whole program one connection, so a request that closes it would cut off another.
+_mt5_lock = Lock()
+# How long the last good reading stands in for a missed one, so the page does not blink.
+_HOLD_SECONDS = 60
+_held: dict[str, tuple[float, Any]] = {}
+
+
+def _hold(key: str, value: Any) -> Any:
+    """Return the new value, or the last good one for a short while when the new one is missing."""
+    now = monotonic()
+    if value is not None:
+        _held[key] = (now, value)
+        return value
+    kept_at, kept = _held.get(key, (now, None))
+    return kept if now - kept_at <= _HOLD_SECONDS else None
 
 
 def _annotate_experimental_execution_scope(
@@ -633,6 +648,16 @@ def _strategy_registry(
             demo_monitor_active=ema_demo_active,
         ),
         row(
+            "m5_ema9_21_breakout_final",
+            "EMA 9/21 Breakout Final",
+            "Practice portfolio",
+            "M5",
+            "BUY/SELL",
+            "SHADOW_ONLY",
+            True,
+            "EMA alignment, optional-EMA-touch pullback, then live break of structure; 1:1.",
+        ),
+        row(
             "rsi14_reversal_shadow",
             "RSI(14) reversal",
             "Indicator research",
@@ -716,7 +741,7 @@ def _read_dashboard_signals(settings: Settings, now: datetime) -> list[dict[str,
 def _live_state(settings: Settings) -> dict[str, Any]:
     now = datetime.now(UTC)
     guard = DemoAccountGuard(settings.allowed_demo_logins, settings.allowed_demo_servers)
-    with ReadOnlyMT5Gateway(
+    with _mt5_lock, ReadOnlyMT5Gateway(
         settings.mt5_path,
         bar_timestamp_offset_seconds=settings.mt5_bar_timestamp_offset_seconds,
         tick_timestamp_offset_seconds=settings.mt5_tick_timestamp_offset_seconds,
@@ -828,6 +853,7 @@ def _live_state(settings: Settings) -> dict[str, Any]:
         if account and account_check.allowed:
             with suppress(MT5UnavailableError, sqlite3.Error, ValueError):
                 strategy_history = demo_strategy_history(gateway, settings, now, account.currency)
+            strategy_history = _hold(f"history:{account.login}", strategy_history)
         return {
             "demo_strategy_history": strategy_history,
             "connected": True,
@@ -1185,7 +1211,8 @@ def overview() -> dict[str, Any]:
         # five-second signal poll so a returned-to-entry setup is not shown as missed.
         if _cache_value is not None and monotonic() - _cache_time < 3:
             return _cache_value
-        _cache_value = build_overview()
+        value = build_overview()
+        _cache_value = _hold("overview", value if value["live"]["connected"] else None) or value
         _cache_time = monotonic()
         return _cache_value
 
@@ -1206,7 +1233,7 @@ def update_micro_direction_control(
         raise HTTPException(status_code=409, detail="Protected micro-scalper demo mode is disabled")
     if request.buy_enabled or request.sell_enabled:
         try:
-            with ReadOnlyMT5Gateway(
+            with _mt5_lock, ReadOnlyMT5Gateway(
                 settings.mt5_path,
                 bar_timestamp_offset_seconds=settings.mt5_bar_timestamp_offset_seconds,
             ) as gateway:
@@ -1231,6 +1258,7 @@ def update_micro_direction_control(
         updated_by="dashboard-demo-control",
     )
     with _cache_lock:
+        _held.pop("overview", None)  # the next answer must show the new setting
         _cache_value = None
         _cache_time = 0.0
     return {
@@ -1271,6 +1299,7 @@ def switch_demo_strategies(request: DemoStrategySwitchRequest) -> dict[str, Any]
         "demo_strategy_switch", {"strategies": sorted(names), "enabled": request.enabled},
     )
     with _cache_lock:
+        _held.pop("overview", None)  # the next answer must show the new setting
         _cache_value = None
         _cache_time = 0.0
     return {"enabled": request.enabled, "switched_off": _switched_off(settings)}
@@ -1366,7 +1395,7 @@ def _chart_data(
     )
     frame = None
     try:
-        with ReadOnlyMT5Gateway(
+        with _mt5_lock, ReadOnlyMT5Gateway(
             settings.mt5_path,
             bar_timestamp_offset_seconds=settings.mt5_bar_timestamp_offset_seconds,
         ) as gateway:

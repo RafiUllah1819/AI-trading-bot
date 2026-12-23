@@ -1740,7 +1740,9 @@ def micro_scalper_demo_monitor(
             minute_key = int(now.timestamp()) // 60
             if minute_key != last_context_second:
                 m1_rates = mt5.copy_rates_from_pos(settings.symbol, mt5.TIMEFRAME_M1, 0, 100)
-                m5_rates = mt5.copy_rates_from_pos(settings.symbol, mt5.TIMEFRAME_M5, 0, 80)
+                # One UTC day for VWAP plus the forming bar. Keep other strategies' history fixed.
+                session_rates = mt5.copy_rates_from_pos(settings.symbol, mt5.TIMEFRAME_M5, 0, 289)
+                m5_rates = session_rates[-80:] if session_rates is not None else None
                 context = (
                     closed_m1_context(
                         m1_rates,
@@ -1799,7 +1801,7 @@ def micro_scalper_demo_monitor(
                         ),
                         m5_ema_vwap_m1_pullback(
                             m1_rates,
-                            m5_rates,
+                            session_rates,
                             now=now,
                             bid=float(raw_tick.bid),
                             ask=float(raw_tick.ask),

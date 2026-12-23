@@ -110,10 +110,12 @@ def attach_intraday_state(table: pd.DataFrame) -> pd.DataFrame:
             for start in starts:
                 end = start + pd.Timedelta(minutes=30)
                 active_end = start + pd.Timedelta(hours=2, minutes=30)
-                opening = result.loc[(times >= start) & (times < end)]
-                if len(opening) != 6:
+                # decision_time is the close. The first tradable bar closes after the range.
+                opening = result.loc[(times > start) & (times <= end)]
+                expected = pd.date_range(start, end, freq="5min", inclusive="right")
+                if list(times.loc[opening.index]) != list(expected):
                     continue
-                active = (times >= end) & (times < active_end)
+                active = (times > end) & (times <= active_end)
                 result.loc[active, f"{prefix}_high"] = float(opening["high"].max())
                 result.loc[active, f"{prefix}_low"] = float(opening["low"].min())
                 result.loc[active, f"{prefix}_active"] = True

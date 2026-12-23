@@ -9,10 +9,13 @@ from goldbot.experimental.focused_trade_history import (
     EMA20_PULLBACK,
     EMA_BREAKOUT_5,
     EMA_RETEST_5,
+    PORTFOLIO_BE075_SETUPS,
     TREND,
     VWAP,
     _intraday_results,
+    _limited_view,
     _period_quality,
+    _recent_trades,
     read_focused_trade_history,
 )
 
@@ -299,7 +302,7 @@ def test_two_trade_limit_marks_extras_and_counts_a_shared_trade_once(tmp_path: P
 
     assert report["limited_days"] == {"2026-12-16": {"trades": 2, "net_pnl": 17.0}}
     momentum = report["strategies"][m15]
-    assert momentum["limited"]["today"] == {"trades": 2, "net_pnl": 17}
+    assert momentum["limited"]["today"] == {"trades": 2, "net_pnl": 17, "wins": 2, "losses": 0}
     assert momentum["limited"]["period"] == {
         "trades": 2, "net_pnl": 17, "wins": 2, "losses": 0, "profit_factor": None,
         "max_drop": 0.0, "best_day": 17.0,
@@ -320,3 +323,31 @@ def test_period_quality_follows_closing_order_across_days() -> None:
         "wins": 2, "losses": 2, "profit_factor": 1.76, "max_drop": 17.0, "best_day": 20.0,
     }
     assert _period_quality([])["best_day"] is None
+
+
+def test_recent_trades_lists_every_strategy_once_newest_first() -> None:
+    def trade(opened: int, closed: int | None, pnl: float | None = 1.0) -> dict[str, object]:
+        at = datetime(2026, 12, 18, 10, tzinfo=UTC)
+        return {
+            "side": "BUY", "entry": 100, "stop": 95, "target": 105, "pnl": pnl, "status": "TP",
+            "opened_at": (at + timedelta(minutes=opened)).isoformat(),
+            "closed_at": (at + timedelta(minutes=closed)).isoformat() if closed else None,
+            "peak": 3,
+        }
+
+    dates = ["2026-12-18"]
+    recorded = {
+        TREND: [trade(0, 60), trade(1, 30), trade(2, 40), trade(70, None, None)],
+        VWAP: [trade(5, 45)],
+        EMA_RETEST_5: [trade(5, 50)],
+        next(iter(PORTFOLIO_BE075_SETUPS)): [trade(5, 55)],
+    }
+    views = {key: _limited_view(trades, dates) for key, trades in recorded.items()}
+    # The third trade came while two were open, and the fourth is still open.
+    assert [(row["strategy"], row["closed_at"][11:16]) for row in _recent_trades(recorded)] == [
+        (TREND, "11:00"), (VWAP, "10:45"), (TREND, "10:30"),
+    ]
+    assert "peak" not in _recent_trades(recorded)[0]
+    assert views[TREND]["last_trade"]["closed_at"] is None
+    assert views[VWAP]["last_trade"]["closed_at"].endswith("10:45:00+00:00")
+    assert _limited_view([], dates)["last_trade"] is None

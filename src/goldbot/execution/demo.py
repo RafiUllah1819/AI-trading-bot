@@ -750,6 +750,25 @@ def attempt_demo_execution(
                 skip("stop/target invalid relative to current price")
                 continue
             risk_distance = abs(execution_price - sl)
+            structure_audit = {}
+            if portfolio_demo and settings.demo_portfolio_structure_exits_enabled:
+                # Validate the rounded request, not the older journal price. Never
+                # move a structural stop or stretch the target to disguise a late entry.
+                from goldbot.execution.portfolio_exits import MAXIMUM_STOP
+
+                digits = int(info.digits)
+                quote, stop, target = (
+                    Decimal(str(round(price, digits))) for price in (execution_price, sl, tp)
+                )
+                quoted_risk = abs(quote - stop)
+                if quoted_risk > Decimal(str(MAXIMUM_STOP)):
+                    skip("portfolio quote exceeds structure stop cap")
+                    continue
+                structure_audit = {
+                    "quoted_stop_distance": float(quoted_risk),
+                    "quoted_target_distance": float(abs(target - quote)),
+                    "quote_below_one_to_one": abs(target - quote) < quoted_risk,
+                }
             minimum_rr = settings.min_reward_risk
             if multi_demo:
                 minimum_rr = MULTI_MIN_LIVE_REWARD_RISK
@@ -845,6 +864,7 @@ def attempt_demo_execution(
                         "estimated_stop_risk_usd": round(
                             volume * risk_distance / tick_size * tick_value, 2
                         ),
+                        **structure_audit,
                         "live_reward_risk": round(abs(execution_price - tp) / risk_distance, 3),
                         "fixed_profit_target_usd": settings.demo_fixed_profit_target_usd,
                         "target_repriced_at_execution": target_repriced,
@@ -928,12 +948,20 @@ def attempt_demo_execution(
                 else execution_price - broker_fill_price
             )
             success = retcode == int(mt5.TRADE_RETCODE_DONE)
+            if structure_audit and success and getattr(sent, "price", 0.0):
+                fill = Decimal(str(broker_fill_price))
+                structure_audit.update({
+                    "fill_stop_distance": float(abs(fill - stop)),
+                    "fill_target_distance": float(abs(target - fill)),
+                    "fill_above_stop_cap": abs(fill - stop) > Decimal(str(MAXIMUM_STOP)),
+                })
             ledger.finish(
                 key,
                 "FILLED" if success else "NOT_FILLED",
                 {
                     "retcode": retcode,
                     "ticket": ticket,
+                    **structure_audit,
                     "deal": int(getattr(sent, "deal", 0) or 0),
                     "broker_fill_price": broker_fill_price,
                     "unprotected_demo_test": bool(settings.demo_unprotected_test_mode),
@@ -952,6 +980,7 @@ def attempt_demo_execution(
                     "entry_price": execution_price,
                     "requested_entry_price": execution_price,
                     "broker_fill_price": broker_fill_price,
+                    **structure_audit,
                     "entry_slippage": adverse_entry_slippage,
                     "broker_deal": int(getattr(sent, "deal", 0) or 0),
                     "broker_order": int(getattr(sent, "order", 0) or 0),

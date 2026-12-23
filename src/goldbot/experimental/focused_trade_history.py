@@ -13,6 +13,8 @@ from zoneinfo import ZoneInfo
 from goldbot.experimental.demo_portfolio_view import PortfolioRules, net, share_one_account
 from goldbot.experimental.ema915_base import EMA915_MODES
 from goldbot.experimental.ema915_trend import EMA915_TREND_1R_BE5
+from goldbot.experimental.ema921_breakout_final import FINAL_RULE
+from goldbot.experimental.ema921_trend import BREAKOUTS, VARIANTS
 from goldbot.experimental.ema_retest_break import EMA_RULE, RULES, VWAP_RULE, stop_now
 from goldbot.experimental.forward_exits import TREND, VWAP
 from goldbot.experimental.shadow_profit_portfolio import read_shadow_profit_portfolio
@@ -59,6 +61,8 @@ TRACKED_SETUPS = (*SETUPS, *PORTFOLIO_BE075_SETUPS)
 
 # The page shows at most this many open trades per strategy. Every trade is still recorded.
 MAX_OPEN_PER_STRATEGY = 2
+# How many closed shadow trades, of all strategies together, the page lists.
+RECENT_TRADES = 120
 
 
 def limit_open_trades(
@@ -117,9 +121,14 @@ def _limited_view(trades: list[dict[str, Any]], dates: list[str]) -> dict[str, A
     return {
         "max_open": MAX_OPEN_PER_STRATEGY,
         "open_trades": [trade for trade in reversed(taken) if trade["closed_at"] is None],
+        "last_trade": taken[-1] if taken else None,
         "skipped_open": sum(trade["closed_at"] is None for trade in trades)
         - sum(trade["closed_at"] is None for trade in taken),
-        "today": {"trades": len(today), "net_pnl": net(today)},
+        "today": {
+            "trades": len(today), "net_pnl": net(today),
+            "wins": sum((trade["pnl"] or 0) > 0 for trade in today),
+            "losses": sum((trade["pnl"] or 0) < 0 for trade in today),
+        },
         "period": {"trades": len(closed), "net_pnl": net(closed), **_period_quality(closed)},
     }
 
@@ -157,9 +166,12 @@ def _recorded_portfolio_days(
 ) -> dict[str, dict[str, Any]]:
     """The recorded one-at-a-time portfolio, by the Pakistan day each trade closed."""
     days: dict[str, dict[str, Any]] = {}
-    for row in db.execute("""
+    columns = {column[1] for column in db.execute("PRAGMA table_info(shadow_profit_trades)")}
+    initial_stop = "initial_stop" if "initial_stop" in columns else "NULL"
+    recovery = "recovered" if "recovered" in columns else "NULL"
+    for row in db.execute(f"""
         SELECT source_id AS id, strategy, side, opened_at, entry, stop, target, closed_at, pnl,
-               status
+               status, {initial_stop} AS initial_stop, {recovery} AS recovered
         FROM shadow_profit_trades WHERE symbol=? AND closed_at IS NOT NULL
         ORDER BY julianday(opened_at) DESC
     """, (symbol,)):
@@ -173,6 +185,23 @@ def _recorded_portfolio_days(
 
 def _after(opened: str, replaced: datetime | None) -> bool:
     return replaced is not None and datetime.fromisoformat(opened) >= replaced
+
+
+def _recent_trades(recorded: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    """The newest closed trades of the strategies on the page, each with its strategy's name.
+
+    Needs the ``extra`` marks of ``_limited_view``: trades over a strategy's limit are left out.
+    """
+    hidden = {EMA_RETEST_5, *PORTFOLIO_BE075_SETUPS}  # the trial's old rule, and a comparison
+    closed = [
+        {"strategy": key, **{name: trade.get(name) for name in (
+            "id", "side", "opened_at", "closed_at", "entry", "stop", "target", "status", "pnl", "recovered",
+        )}}
+        for key, trades in recorded.items() if key not in hidden
+        for trade in trades if trade["closed_at"] and not trade["extra"]
+    ]
+    closed.sort(key=lambda row: datetime.fromisoformat(str(row["closed_at"])), reverse=True)
+    return closed[:RECENT_TRADES]
 
 
 def _limited_days(
@@ -263,7 +292,7 @@ def read_focused_trade_history(
         for key in (
             *TRACKED_SETUPS, EMA_RETEST_5, EMA_BREAKOUT_5, TREND, VWAP, *EMA915_MODES,
             EMA915_TREND_1R_BE5, VIDEO_CROSS_BALANCED, VIDEO_CROSS_HOUR_RESEARCH,
-            *(rule.name for rule in RULES),
+            *(rule.name for rule in RULES), FINAL_RULE.name, *(variant.name for variant in VARIANTS),
         )
     }
     retest_replaced: datetime | None = None
@@ -337,7 +366,7 @@ def read_focused_trade_history(
             key not in TRACKED_SETUPS
             and key not in (
                 *EMA915_MODES, VWAP_RULE.name, VIDEO_CROSS_BALANCED,
-                VIDEO_CROSS_HOUR_RESEARCH,
+                VIDEO_CROSS_HOUR_RESEARCH, *(variant.name for variant in VARIANTS),
             )
             and trade["pnl"] is not None
         ):
@@ -491,7 +520,7 @@ def read_focused_trade_history(
                         "risk": abs(row["entry"] - row["stop"]),
                     })
 
-        for rule in RULES:
+        for rule in (*RULES, *VARIANTS):
             if rule.trades not in tables:
                 continue
             for row in db.execute(f"""
@@ -503,7 +532,20 @@ def read_focused_trade_history(
             """, (symbol, *hour_bounds)):
                 record(rule.name, {
                     **dict(row), "recovered": False, "risk": abs(row["entry"] - row["stop"]),
-                    "stop": row["stop"] if row["closed_at"] else stop_now(row),
+                    "stop": row["stop"] if row["closed_at"] or rule in BREAKOUTS else stop_now(row),
+                })
+
+        if FINAL_RULE.trades in tables:
+            for row in db.execute(f"""
+                SELECT opened AS opened_at, side, entry, target, stop, peak, pnl,
+                       closed AS closed_at, status
+                FROM {FINAL_RULE.trades}
+                WHERE symbol=? AND (closed IS NULL
+                       OR julianday(closed) BETWEEN julianday(?) AND julianday(?))
+            """, (symbol, *hour_bounds)):
+                record(FINAL_RULE.name, {
+                    **dict(row), "recovered": False,
+                    "risk": abs(row["entry"] - row["stop"]),
                 })
 
         if "video_cross_balanced_trades" in tables:
@@ -535,6 +577,7 @@ def read_focused_trade_history(
         history["open_trades"].sort(key=lambda trade: trade["opened_at"], reverse=True)
         for day in history["days"].values():
             day["fills"].sort(key=lambda trade: trade["closed_at"], reverse=True)
+    recent_trades = _recent_trades(recorded)
     comparison_started_at = None
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         if db.execute("""
@@ -569,6 +612,7 @@ def read_focused_trade_history(
     return {"dates": dates, "strategies": histories, "combined_days": combined_days,
             "combined_repeats": combined_repeats,
             "limited_days": _limited_days(recorded, dates, retest_replaced),
+            "recent_trades": recent_trades,
             "ema915_started_at": ema915_started_at,
             "ema915_trend_started_at": ema915_trend_started_at,
             "combined_intraday": _intraday_results(today_events),
